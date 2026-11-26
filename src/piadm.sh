@@ -762,8 +762,11 @@ update_boot_sectors() {
 	# alter the generation of boot_devices accordingly.  Generate the
 	# pool's boot devices now, in case we did something hyper-clever for
 	# the pool.  s1 may be created, but not yet PCFS...
+	# OpenZFS prints vdevs as /dev/dsk/cXtYdZsN under -P, illumos ZFS as
+	# cXtYdZsN; keep the bare disk name either way.
 	mapfile -t boot_devices < <(zpool list -vHP "$pool" | \
-		grep -E 'c[0-9]+' | awk '{print $1}' | sed -E 's/s[0-9]+//g')
+		grep -E 'c[0-9]+' | awk '{print $1}' | \
+		sed -E 's#^/dev/dsk/##; s/s[0-9]+//g')
 
 	# Reality check the pool was created with -B.
 	# First way to do this is to check for the `bootsize` property not
@@ -1625,7 +1628,8 @@ bootable() {
 			# Check for pcfs partition on pool disks.
 			mapfile -t boot_devices < \
 				<(zpool list -vHP "${pool}" | \
-				grep -E 'c[0-9]+' | awk '{print $1}')
+				grep -E 'c[0-9]+' | awk '{print $1}' | \
+				sed -E 's#^/dev/dsk/##')
 			for a in "${boot_devices[@]}"; do
 				noslice=$(echo "$a" | sed -E 's/s[0-9]+//g')
 				tdir=$(mktemp -d)
