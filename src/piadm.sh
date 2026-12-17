@@ -996,6 +996,44 @@ EOF
 	done
 }
 
+# Succeed if the boot blocks and loader in boot image directory $1 (relative
+# to /$bootfs, which is the current directory) can read the files this kernel
+# writes to /$bootfs.  activate() rewrites the /boot, /platform and os/*
+# symlinks, and the loader follows them.
+#
+# Loaders and gptzfsboot built before the SA-layout fix read a znode's
+# attributes at fixed offsets that assume the legacy ZPL layout.  OpenZFS
+# platform images built before the kernel kept that layout store ZPL_PROJID
+# (pflag ZFS_PROJID) on new symlinks of project_quota datasets, which moves
+# the target out from under those loaders: the pool then stops at the
+# gptzfsboot "boot:" prompt.  Fixed loaders carry the SA attribute names,
+# such as ZPL_SYMLINK.  illumos ZFS, which has no `zfs version`, never stores
+# ZPL_PROJID on a symlink.
+boot_reads_new_files() {
+	local dir=$1 f legacy=no probe obj pflags
+
+	for f in gptzfsboot loader loader64.efi; do
+		[[ -f $dir/$f ]] || continue
+		if ! strings -a "$dir/$f" | grep -qx ZPL_SYMLINK; then
+			legacy=yes
+			break
+		fi
+	done
+	[[ $legacy == yes ]] || return 0
+	zfs version >/dev/null 2>&1 || return 0
+
+	# Make a symlink as activate() would, and look at what reached disk.
+	probe=.piadm-layout-probe.$$
+	ln -s probe "$probe" || return 1
+	zpool sync "$pool" >/dev/null 2>&1 || sync
+	obj=$(ls -id "$probe" | awk '{print $1}')
+	pflags=$(zdb -dddd "$bootfs" "$obj" 2>/dev/null | \
+		awk '$1 == "pflags" { print $2; exit }')
+	rm -f "$probe"
+	[[ $pflags =~ ^[0-9a-fA-F]+$ ]] || return 1
+	(( (16#$pflags & 16#800000000000) == 0 ))
+}
+
 activate() {
 	pistamp=$1
 	piname_present_get_bootfs "$pistamp" "$2"
@@ -1008,7 +1046,10 @@ activate() {
 		else
 			bootstamp=""
 		fi
-		if [[ $bootstamp == "$pistamp" ]]; then
+		# An active PI whose own boot image was kept back by
+		# boot_reads_new_files() gets it now.
+		if [[ $bootstamp == "$pistamp" && ( ! -d boot-$pistamp || \
+		    $(cat etc/version/boot 2>/dev/null) == "$pistamp" ) ]]; then
 			vecho "NOTE: $pistamp is the current active PI."
 			regenerate_os
 			return
@@ -1022,7 +1063,18 @@ activate() {
 
 	# Okay, at this point we have the platform sorted out.  Let's see if
 	# we can do the same with the boot.
-	if [[ -d boot-$pistamp ]]; then
+	keep_boot=no
+	if [[ -d boot-$pistamp ]] && ! boot_reads_new_files "boot-$pistamp"
+	then
+		eecho "WARNING: the boot image of $pistamp cannot read the" \
+			"ZFS layout this kernel writes, and would leave" \
+			"/$bootfs unbootable."
+		eecho "Keeping boot image $(cat etc/version/boot)."
+		eecho "To install the $pistamp boot image, boot $pistamp" \
+			"and run 'piadm activate $pistamp' again."
+		keep_boot=yes
+	fi
+	if [[ -d boot-$pistamp && $keep_boot == no ]]; then
 		rm -f boot
 		ln -s ./boot-"$pistamp" boot
 		mkdir -p etc/version
@@ -1035,7 +1087,9 @@ activate() {
 
 		vecho "    with a new boot image,"
 	else
-		vecho "	   WARNING: $pistamp has no matching boot image, using"
+		[[ $keep_boot == yes ]] || \
+			vecho "	   WARNING: $pistamp has no matching boot" \
+				"image, using"
 		if [[ ! -f etc/version/boot ]]; then
 			fatal "No boot version available on /$bootfs"
 		elif [[ ! -d boot/. ]]; then
